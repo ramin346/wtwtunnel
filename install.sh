@@ -43,10 +43,20 @@ def setup():
         run('systemctl','enable','--now','wtw-'+name)
     # Download upstream release assets for amd64/arm64; fail explicitly if unavailable.
     installer="""python3 - <<'INSTALL'
-import urllib.request,json,platform,tarfile,zipfile,io,os
+import urllib.request,urllib.parse,json,platform,tarfile,zipfile,io,os,re,html
 arch={'x86_64':'amd64','aarch64':'arm64'}[platform.machine()]
 for repo,name in [('Musixal/Backhaul','backhaul'),('rathole-org/rathole','rathole')]:
-    assets=json.load(urllib.request.urlopen('https://api.github.com/repos/'+repo+'/releases/latest'))['assets']
+    if os.path.isfile('/usr/local/bin/'+name) and os.access('/usr/local/bin/'+name,os.X_OK):
+        continue
+    root='https://github.com/'+repo
+    req=urllib.request.Request(root+'/releases/latest',headers={'User-Agent':'Mozilla/5.0'})
+    with urllib.request.urlopen(req,timeout=40) as response:
+        tag=response.geturl().split('/tag/')[-1]
+    req=urllib.request.Request(root+'/releases/expanded_assets/'+tag,headers={'User-Agent':'Mozilla/5.0'})
+    with urllib.request.urlopen(req,timeout=40) as response:
+        page=response.read().decode()
+    links=re.findall(r'href="([^"]+/releases/download/[^"]+)"',page)
+    assets=[{'name':urllib.parse.unquote(u.rsplit('/',1)[-1]),'browser_download_url':urllib.parse.urljoin(root,html.unescape(u))} for u in links]
     keys=[arch] if name=='backhaul' else (['x86_64'] if arch=='amd64' else ['aarch64'])
     a=next(x for x in assets if 'linux' in x['name'].lower() and any(k in x['name'].lower() for k in keys) and x['name'].endswith(('.tar.gz','.zip')) and 'musl' not in x['name'])
     raw=urllib.request.urlopen(a['browser_download_url']).read()
