@@ -227,6 +227,28 @@ def update():
         run('bash','-n',path)
         sp.run(['bash',path],check=True)
     finally: os.unlink(path)
+def connection_check():
+    s=state()
+    if s.get('foreign'):
+        print('Run connection check on IRAN server for end-to-end results.')
+        return
+    print('Live connection check (Ctrl+C to stop)')
+    try:
+        while True:
+            print('\n'+time.strftime('%Y-%m-%d %H:%M:%S'))
+            from concurrent.futures import ThreadPoolExecutor
+            routes=[r for r in s['routes'] if s.get('installed_method','auto') in ('auto',r[0])]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results=list(pool.map(lambda r:probe(r,s),routes))
+            selected=s.get('method','auto')
+            active=next((r[0] for r,ms in zip(routes,results) if ms is not None and selected in ('auto',r[0])),None)
+            for r,ms in zip(routes,results):
+                print(r[0]+': '+('CONNECTED '+str(ms)+' ms' if ms is not None else 'DISCONNECTED'))
+            running=sp.run(['systemctl','is-active','--quiet','wtw-router']).returncode==0
+            print('Router: '+('RUNNING' if running else 'STOPPED'))
+            print('Available selected route: '+(active or 'NONE'))
+            time.sleep(5)
+    except KeyboardInterrupt: print('\nReturning to menu')
 def select_method():
     if not (D/'state.json').exists(): setup(); return
     s=state()
@@ -286,7 +308,7 @@ if '--router' in sys.argv: router(); sys.exit()
 if '--join' in sys.argv: setup(); sys.exit()
 if '--ports' in sys.argv: foreign_ports(); sys.exit()
 while True:
-    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n6. Add config ports\n7. List config ports\n8. Update script\n9. Select tunnel method\n0. Exit')
+    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n6. Add config ports\n7. List config ports\n8. Update script\n9. Select tunnel method\n10. Live connection check\n0. Exit')
     try:
         c=ask('Select')
         if c=='0': break
@@ -297,6 +319,7 @@ while True:
         elif c=='7': list_ports()
         elif c=='8': update(); break
         elif c=='9': select_method()
+        elif c=='10': connection_check()
         elif c=='5' and ask('Confirm y/n','n')=='y': manage(True)
     except Exception as e: print('ERROR:',e)
 PY
