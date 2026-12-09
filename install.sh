@@ -8,7 +8,7 @@ apt-get update -qq
 apt-get install -y -qq python3 wireguard-tools curl openssl socat unzip ca-certificates
 cat > /usr/local/bin/wtwtunnel <<'PY'
 #!/usr/bin/env python3
-import base64, shlex, os, subprocess as sp, json, time, socket, secrets, ipaddress, pathlib, sys
+import base64, shlex, re, tempfile, os, subprocess as sp, json, time, socket, secrets, ipaddress, pathlib, sys
 D=pathlib.Path('/etc/wtwtunnel')
 def run(*a, data=None):
     return sp.check_output(a,input=data,text=True).strip()
@@ -107,7 +107,7 @@ INSTALL"""
     put('/etc/wtwtunnel/rathole.toml',client)
     unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml'); unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml',True)
     routes.append(['Rathole','127.0.0.1',dp,hp])
-    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,foreign=foreign)))
+    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,foreign=foreign,target=target,base=base)))
     if foreign:
         print('Foreign setup complete. Return to Iran and run Test again.')
         return
@@ -132,6 +132,88 @@ def test():
     for route in s['routes']:
         ms=probe(route,s)
         print(route[0], 'OPEN '+str(ms)+' ms' if ms is not None else 'FAILED / unavailable')
+def save_state(s):
+    p=D/'state.json.tmp'
+    p.write_text(json.dumps(s)); p.chmod(0o600); p.replace(D/'state.json')
+def mappings(s):
+    if 'mappings' in s: return s['mappings']
+    base=s['routes'][0][2]-5
+    target=s.get('target')
+    if target is None and not s.get('foreign'):
+        m=re.search(r'127\.0\.0\.1:'+str(base+9)+r'=127\.0\.0\.1:(\d+)',(D/'tcpmux.toml').read_text())
+        if m: target=int(m.group(1))
+    if target is None: raise ValueError('Cannot recover original target port')
+    return [dict(public=s['public'],target=target,routes=s['routes'])]
+def list_ports():
+    s=state()
+    if s.get('foreign'): print('Manage ports on Iran server'); return
+    print('IRAN PORT -> FOREIGN PORT')
+    for m in mappings(s): print(str(m['public'])+' -> '+str(m['target']))
+def add_ports():
+    s=state()
+    if s.get('foreign'): raise ValueError('Run on Iran server')
+    ms=mappings(s)
+    base=s['routes'][0][2]-5
+    raw=ask('Ports (e.g. 443,8443,8080:2020; Iran:Foreign)')
+    added=[]
+    used={m['public'] for m in ms}
+    internal=set(range(base,base+14))
+    for m in ms:
+        internal.update(r[2] for r in m['routes'])
+    for item in raw.split(','):
+        p=item.strip().split(':')
+        if len(p)>2: raise ValueError('Invalid mapping')
+        public=int(p[0]); target=int(p[-1])
+        if not 1<=public<=65535 or not 1<=target<=65535 or public in used or public in internal: raise ValueError('Invalid or occupied port')
+        with socket.socket() as sock: sock.bind(('0.0.0.0',public))
+        start=base+14
+        while start+3<=65535 and any(x in internal or x in used or x in (public,target) for x in range(start,start+4)): start+=4
+        if start+3>65535: raise ValueError('No internal ports available')
+        routes=[[r[0],r[1],start+i,r[3]] for i,r in enumerate(s['routes'])]
+        m=dict(public=public,target=target,routes=routes)
+        added.append(m); ms.append(m); used.add(public); internal.update(range(start,start+4))
+    payload=base64.urlsafe_b64encode(json.dumps(dict(token=s['token'],mappings=added)).encode()).decode()
+    print('Run on FOREIGN server first (private command):')
+    print('bash <(curl -fsSL https://raw.githubusercontent.com/ramin346/wtwtunnel/main/install.sh) --ports '+shlex.quote(payload))
+    if ask('Foreign setup successful? y/n','n')!='y': return
+    for m in added:
+        for i,mode in enumerate(['tcpmux','wssmux'],1):
+            p=D/(mode+'.toml')
+            body=p.read_text()
+            line=f'"127.0.0.1:{m["routes"][i][2]}=127.0.0.1:{m["target"]}"'
+            body=re.sub(r'(ports\s*=\s*\[[^\n]*)(\])',lambda x:x[1]+', '+line+x[2],body,count=1)
+            p.write_text(body)
+        p=D/'rathole.toml'
+        with p.open('a') as out: out.write(f'\n[server.services.port{m["public"]}]\ntoken = "{s["token"]}"\nbind_addr = "127.0.0.1:{m["routes"][3][2]}"\n')
+    s['mappings']=ms; save_state(s)
+    run('systemctl','restart','wtw-tcpmux','wtw-wssmux','wtw-rathole')
+    run('systemctl','enable','--now','wtw-router')
+    run('systemctl','restart','wtw-router')
+    list_ports()
+def foreign_ports():
+    s=state()
+    cfg=json.loads(base64.urlsafe_b64decode(sys.argv[2]))
+    if not s.get('foreign') or not secrets.compare_digest(cfg['token'],s['token']): raise ValueError('Wrong server or token')
+    for m in cfg['mappings']:
+        public=int(m['public']); target=int(m['target']); p=int(m['routes'][0][2])
+        if not all(1<=x<=65535 for x in (public,target,p)): raise ValueError('Invalid port')
+        with socket.create_connection(('127.0.0.1',target),timeout=3): pass
+        name='wtw-port'+str(public)
+        unit='[Unit]\nAfter=wg-quick@wtw0.service\n[Service]\nRestart=always\nRestartSec=3\nExecStart=/usr/bin/socat TCP-LISTEN:'+str(p)+',bind=10.203.77.2,reuseaddr,fork TCP:127.0.0.1:'+str(target)+'\n[Install]\nWantedBy=multi-user.target\n'
+        pathlib.Path('/etc/systemd/system/'+name+'.service').write_text(unit)
+        path=D/'rathole.toml'
+        with path.open('a') as out: out.write(f'\n[client.services.port{public}]\ntoken = "{s["token"]}"\nlocal_addr = "127.0.0.1:{target}"\n')
+        run('systemctl','daemon-reload'); run('systemctl','enable','--now',name)
+    run('systemctl','restart','wtw-rathole')
+    print('Foreign ports applied. Return to Iran.')
+def update():
+    url='https://raw.githubusercontent.com/ramin346/wtwtunnel/main/install.sh?update='+str(time.time_ns())
+    with tempfile.NamedTemporaryFile(prefix='wtw-update-',delete=False) as f: path=f.name
+    try:
+        run('curl','-fsSL','--retry','3',url,'-o',path)
+        run('bash','-n',path)
+        sp.run(['bash',path],check=True)
+    finally: os.unlink(path)
 def router():
     import threading, select
     s=state(); active=[None]
@@ -139,10 +221,11 @@ def router():
         while True:
             active[0]=next((r for r in s['routes'] if probe(r,s) is not None),None)
             time.sleep(10)
-    def forward(c):
+    def forward(c,m):
         try:
-            r=active[0]
-            if not r: return
+            chosen=active[0]
+            if not chosen: return
+            r=next(x for x in m['routes'] if x[0]==chosen[0])
             with socket.create_connection((r[1],r[2]),timeout=5) as upstream:
                 c.setblocking(True); upstream.settimeout(None)
                 while True:
@@ -153,11 +236,15 @@ def router():
         except OSError: pass
         finally: c.close()
     threading.Thread(target=monitor,daemon=True).start()
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-        listener.bind(('0.0.0.0',s['public'])); listener.listen(256)
-        while True:
-            c,_=listener.accept(); threading.Thread(target=forward,args=(c,),daemon=True).start()
+    def listen(m):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            listener.bind(('0.0.0.0',m['public'])); listener.listen(256)
+            while True:
+                c,_=listener.accept(); threading.Thread(target=forward,args=(c,m),daemon=True).start()
+    ms=mappings(s)
+    for m in ms[1:]: threading.Thread(target=listen,args=(m,),daemon=True).start()
+    listen(ms[0])
 def manage(remove=False):
     s=state()
     cmd='systemctl '+('disable --now' if remove else 'restart')+' wtw-tcpmux wtw-wssmux wtw-rathole wg-quick@wtw0'
@@ -166,14 +253,18 @@ def manage(remove=False):
     if remove: (D/'state.json').unlink()
 if '--router' in sys.argv: router(); sys.exit()
 if '--join' in sys.argv: setup(); sys.exit()
+if '--ports' in sys.argv: foreign_ports(); sys.exit()
 while True:
-    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n0. Exit')
+    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n6. Add config ports\n7. List config ports\n8. Update script\n0. Exit')
     try:
         c=ask('Select')
         if c=='0': break
         if c=='1': setup()
         elif c in ('2','4'): test()
         elif c=='3': manage()
+        elif c=='6': add_ports()
+        elif c=='7': list_ports()
+        elif c=='8': update(); break
         elif c=='5' and ask('Confirm y/n','n')=='y': manage(True)
     except Exception as e: print('ERROR:',e)
 PY
