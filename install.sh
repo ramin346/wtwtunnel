@@ -129,6 +129,7 @@ def probe(route,s):
     except Exception: return None
 def test():
     s=state()
+    print('Selected method: '+s.get('method','auto'))
     for route in s['routes']:
         ms=probe(route,s)
         print(route[0], 'OPEN '+str(ms)+' ms' if ms is not None else 'FAILED / unavailable')
@@ -214,12 +215,28 @@ def update():
         run('bash','-n',path)
         sp.run(['bash',path],check=True)
     finally: os.unlink(path)
+def select_method():
+    s=state()
+    if s.get('foreign'): raise ValueError('Run on Iran server')
+    print('0. Automatic failover')
+    for i,r in enumerate(s['routes'],1):
+        ms=probe(r,s)
+        print(str(i)+'. '+r[0]+' - '+('OPEN '+str(ms)+' ms' if ms is not None else 'FAILED'))
+    c=int(ask('Select tunnel method','0'))
+    if not 0<=c<=len(s['routes']): raise ValueError('Invalid selection')
+    if c and probe(s['routes'][c-1],s) is None:
+        raise ValueError('Selected route is unavailable')
+    s['method']=s['routes'][c-1][0] if c else 'auto'
+    save_state(s)
+    run('systemctl','enable','--now','wtw-router')
+    run('systemctl','restart','wtw-router')
+    print('Selected method: '+s['method'])
 def router():
     import threading, select
     s=state(); active=[None]
     def monitor():
         while True:
-            active[0]=next((r for r in s['routes'] if probe(r,s) is not None),None)
+            active[0]=next((r for r in s['routes'] if (s.get('method','auto') in ('auto',r[0])) and probe(r,s) is not None),None)
             time.sleep(10)
     def forward(c,m):
         try:
@@ -255,7 +272,7 @@ if '--router' in sys.argv: router(); sys.exit()
 if '--join' in sys.argv: setup(); sys.exit()
 if '--ports' in sys.argv: foreign_ports(); sys.exit()
 while True:
-    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n6. Add config ports\n7. List config ports\n8. Update script\n0. Exit')
+    print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n6. Add config ports\n7. List config ports\n8. Update script\n9. Select tunnel method\n0. Exit')
     try:
         c=ask('Select')
         if c=='0': break
@@ -265,6 +282,7 @@ while True:
         elif c=='6': add_ports()
         elif c=='7': list_ports()
         elif c=='8': update(); break
+        elif c=='9': select_method()
         elif c=='5' and ask('Confirm y/n','n')=='y': manage(True)
     except Exception as e: print('ERROR:',e)
 PY
