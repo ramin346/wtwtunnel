@@ -5,10 +5,10 @@ export DEBIAN_FRONTEND=noninteractive
 D=/etc/wtwtunnel
 mkdir -p "$D"; chmod 700 "$D"; umask 077
 apt-get update -qq
-apt-get install -y -qq python3 openssh-client wireguard-tools curl openssl socat unzip ca-certificates
+apt-get install -y -qq python3 wireguard-tools curl openssl socat unzip ca-certificates
 cat > /usr/local/bin/wtwtunnel <<'PY'
 #!/usr/bin/env python3
-import os, subprocess as sp, json, time, socket, secrets, ipaddress, pathlib, sys
+import base64, shlex, os, subprocess as sp, json, time, socket, secrets, ipaddress, pathlib, sys
 D=pathlib.Path('/etc/wtwtunnel')
 def run(*a, data=None):
     return sp.check_output(a,input=data,text=True).strip()
@@ -19,30 +19,28 @@ def port(q,d):
     if not 1024<=p<=65535: raise ValueError('Port must be 1024-65535')
     return p
 def setup():
-    ip=str(ipaddress.IPv4Address(ask('Foreign server IPv4')))
-    sshport=int(ask('SSH port','22'))
-    remote=['ssh','-p',str(sshport),'-o','ConnectTimeout=10','root@'+ip]
-    def r(cmd): return run(*remote,cmd)
-    def put(path,body):
-        run(*remote,'umask 077; cat > '+path,data=body)
-    print('Confirm SSH host fingerprint and authenticate. SSH key recommended.')
-    r('mkdir -p /etc/wtwtunnel; chmod 700 /etc/wtwtunnel; apt-get update -qq && apt-get install -y -qq wireguard-tools socat curl unzip openssl python3 ca-certificates')
-    public=port('Public TCP port on Iran',2020)
-    target=port('Existing service port on foreign server',2020)
-    base=port('First tunnel control port',31000)
-    if base>65520 or public in range(base,base+12): raise ValueError('Port overlap')
+    foreign = len(sys.argv)>2 and sys.argv[1]=='--join'
     if (D/'state.json').exists(): raise ValueError('Remove existing setup first')
-    # Require existing service and avoid overwriting listeners.
-    r('ss -lntH | grep -E ":'+str(target)+'[[:space:]]" >/dev/null')
-    token=secrets.token_hex(32)
+    if foreign:
+        cfg=json.loads(base64.urlsafe_b64decode(sys.argv[2]))
+        iran=str(ipaddress.IPv4Address(cfg['iran']))
+        public,target,base,token=cfg['public'],cfg['target'],cfg['base'],cfg['token']
+    else:
+        iran=str(ipaddress.IPv4Address(ask('Iran public IPv4')))
+        public=port('Public TCP port on Iran',2020)
+        target=port('Existing service port on foreign server',2020)
+        base=port('First tunnel control port',31000)
+        token=secrets.token_hex(32)
+    if base>65520 or public in range(base,base+14) or target in range(base,base+14): raise ValueError('Port overlap')
     def write(path,body): pathlib.Path(path).write_text(body)
+    def put(path,body):
+        if foreign: write(path,body)
     def unit(name,cmd,remote_side=False):
+        if remote_side != foreign: return
         body='[Unit]\nDescription=WTW '+name+'\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart='+cmd+'\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=multi-user.target\n'
-        path='/etc/systemd/system/wtw-'+name+'.service'
-        if remote_side:
-            put(path,body); r('systemctl daemon-reload; systemctl enable --now wtw-'+name)
-        else:
-            write(path,body); run('systemctl','daemon-reload'); run('systemctl','enable','--now','wtw-'+name)
+        write('/etc/systemd/system/wtw-'+name+'.service',body)
+        run('systemctl','daemon-reload')
+        run('systemctl','enable','--now','wtw-'+name)
     # Download upstream release assets for amd64/arm64; fail explicitly if unavailable.
     installer="""python3 - <<'INSTALL'
 import urllib.request,json,platform,tarfile,zipfile,io,os
@@ -60,13 +58,15 @@ for repo,name in [('Musixal/Backhaul','backhaul'),('rathole-org/rathole','rathol
     open(p,'wb').write(b); os.chmod(p,0o755)
 INSTALL"""
     print('Installing upstream binaries on both hosts...')
-    run('bash','-c',installer); r(installer)
-    localkey=run('wg','genkey'); localpub=run('wg','pubkey',data=localkey+'\n')
-    remotekey=r('wg genkey'); remotepub=run('wg','pubkey',data=remotekey+'\n')
-    write('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {localkey}\nAddress = 10.203.77.1/30\nListenPort = {base}\n[Peer]\nPublicKey = {remotepub}\nAllowedIPs = 10.203.77.2/32\n')
-    iran=str(ipaddress.IPv4Address(ask('Iran public IPv4')))
-    put('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {remotekey}\nAddress = 10.203.77.2/30\n[Peer]\nPublicKey = {localpub}\nAllowedIPs = 10.203.77.1/32\nEndpoint = {iran}:{base}\nPersistentKeepalive = 15\n')
-    run('systemctl','enable','--now','wg-quick@wtw0'); r('systemctl enable --now wg-quick@wtw0')
+    run('bash','-c',installer)
+    if foreign:
+        remotekey=cfg['peerkey']; localpub=cfg['iranpub']
+        put('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {remotekey}\nAddress = 10.203.77.2/30\n[Peer]\nPublicKey = {localpub}\nAllowedIPs = 10.203.77.1/32\nEndpoint = {iran}:{base}\nPersistentKeepalive = 15\n')
+    else:
+        localkey=run('wg','genkey'); localpub=run('wg','pubkey',data=localkey+'\n')
+        remotekey=run('wg','genkey'); remotepub=run('wg','pubkey',data=remotekey+'\n')
+        write('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {localkey}\nAddress = 10.203.77.1/30\nListenPort = {base}\n[Peer]\nPublicKey = {remotepub}\nAllowedIPs = 10.203.77.2/32\n')
+    run('systemctl','enable','--now','wg-quick@wtw0')
     # Dedicated health endpoint on foreign host; verify response through each actual tunnel.
     health=base+4
     put('/etc/wtwtunnel/health.py', 'from http.server import HTTPServer,BaseHTTPRequestHandler\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200); self.end_headers(); self.wfile.write('+repr(token.encode())+')\nHTTPServer(("127.0.0.1",'+str(health)+'),H).serve_forever()\n')
@@ -76,13 +76,14 @@ INSTALL"""
     # Use distinct private WG forwarding port to avoid wildcard service conflict.
     unit('wg-data',f'/usr/bin/socat TCP-LISTEN:{base+5},bind=10.203.77.2,reuseaddr,fork TCP:127.0.0.1:{target}',True)
     routes=[['WireGuard','10.203.77.2',base+5,health]]
-    run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','365','-subj','/CN='+iran,'-keyout',str(D/'tls.key'),'-out',str(D/'tls.crt'))
+    if not foreign: run('openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','365','-subj','/CN='+iran,'-keyout',str(D/'tls.key'),'-out',str(D/'tls.crt'))
     for i,mode in enumerate(['tcpmux','wssmux'],1):
         ctl=base+i; hp=base+6+i*2; dp=hp+1
         server=f'[server]\nbind_addr = "0.0.0.0:{ctl}"\ntransport = "{mode}"\ntoken = "{token}"\nweb_port = 0\nskip_optz = true\nports = ["127.0.0.1:{hp}=127.0.0.1:{health}", "127.0.0.1:{dp}=127.0.0.1:{target}"]\n'
         if mode=='wssmux': server+='tls_cert = "/etc/wtwtunnel/tls.crt"\ntls_key = "/etc/wtwtunnel/tls.key"\n'
         client=f'[client]\nremote_addr = "{iran}:{ctl}"\ntransport = "{mode}"\ntoken = "{token}"\nweb_port = 0\nskip_optz = true\n'
-        write(D/(mode+'.toml'),server); put('/etc/wtwtunnel/'+mode+'.toml',client)
+        if not foreign: write(D/(mode+'.toml'),server)
+        put('/etc/wtwtunnel/'+mode+'.toml',client)
         unit(mode,'/usr/local/bin/backhaul -c /etc/wtwtunnel/'+mode+'.toml')
         unit(mode,'/usr/local/bin/backhaul -c /etc/wtwtunnel/'+mode+'.toml',True)
         routes.append([mode,'127.0.0.1',dp,hp])
@@ -92,12 +93,21 @@ INSTALL"""
     for name,p,t in [('health',hp,health),('data',dp,target)]:
         server+=f'[server.services.{name}]\ntoken = "{token}"\nbind_addr = "127.0.0.1:{p}"\n'
         client+=f'[client.services.{name}]\ntoken = "{token}"\nlocal_addr = "127.0.0.1:{t}"\n'
-    write(D/'rathole.toml',server); put('/etc/wtwtunnel/rathole.toml',client)
+    if not foreign: write(D/'rathole.toml',server)
+    put('/etc/wtwtunnel/rathole.toml',client)
     unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml'); unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml',True)
     routes.append(['Rathole','127.0.0.1',dp,hp])
-    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,ip=ip,sshport=sshport)))
-    print('Allow inbound UDP',base,'and TCP',str(base+1)+'-'+str(base+3),'on Iran firewall from foreign IP. Allow public TCP',public)
-    time.sleep(8); test()
+    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,foreign=foreign)))
+    if foreign:
+        print('Foreign setup complete. Return to Iran and run Test again.')
+        return
+    cfg=dict(iran=iran,public=public,target=target,base=base,token=token,peerkey=remotekey,iranpub=localpub)
+    code=base64.urlsafe_b64encode(json.dumps(cfg).encode()).decode()
+    print('Allow inbound UDP',base,'and TCP',str(base+1)+'-'+str(base+3),'on Iran firewall. Allow public TCP',public)
+    print('Run this private command on FOREIGN server (contains secrets):')
+    print('bash <(curl -fsSL https://raw.githubusercontent.com/ramin346/wtwtunnel/main/install.sh) --join '+shlex.quote(code))
+    input('Press Enter after foreign installation completes...')
+    test()
     if ask('Enable automatic failover? y/n','y')=='y': unit('router','/usr/local/bin/wtwtunnel --router')
 def state(): return json.loads((D/'state.json').read_text())
 def probe(route,s):
@@ -141,10 +151,11 @@ def router():
 def manage(remove=False):
     s=state()
     cmd='systemctl '+('disable --now' if remove else 'restart')+' wtw-tcpmux wtw-wssmux wtw-rathole wg-quick@wtw0'
-    run('ssh','-p',str(s['sshport']),'root@'+s['ip'],cmd+' wtw-health wtw-wg-health wtw-wg-data')
-    sp.run(['bash','-c',cmd+' wtw-router'],check=False)
+    extra=' wtw-health wtw-wg-health wtw-wg-data' if s.get('foreign') else ' wtw-router'
+    sp.run(['bash','-c',cmd+extra],check=False)
     if remove: (D/'state.json').unlink()
 if '--router' in sys.argv: router(); sys.exit()
+if '--join' in sys.argv: setup(); sys.exit()
 while True:
     print('\nWTW TUNNEL MANAGER\n1. Setup & Test\n2. Status\n3. Restart\n4. Test again\n5. Remove (disable services)\n0. Exit')
     try:
@@ -157,4 +168,4 @@ while True:
     except Exception as e: print('ERROR:',e)
 PY
 chmod 700 /usr/local/bin/wtwtunnel
-exec /usr/local/bin/wtwtunnel
+exec /usr/local/bin/wtwtunnel "$@"
