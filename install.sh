@@ -18,6 +18,18 @@ def port(q,d):
     p=int(ask(q,str(d)))
     if not 1024<=p<=65535: raise ValueError('Port must be 1024-65535')
     return p
+def detect_ipv4():
+    for url in ('https://api.ipify.org','https://ipv4.icanhazip.com'):
+        try:
+            ip=ipaddress.IPv4Address(run('curl','-4fsS','--connect-timeout','3','--max-time','5',url))
+            if ip.is_global: return str(ip)
+        except Exception: pass
+    try:
+        for line in run('ip','-4','-o','addr','show','scope','global').splitlines():
+            ip=ipaddress.IPv4Address(line.split(' inet ')[1].split('/')[0])
+            if ip.is_global: return str(ip)
+    except Exception: pass
+    return ''
 def setup():
     foreign = len(sys.argv)>2 and sys.argv[1]=='--join'
     if (D/'state.json').exists(): raise ValueError('Remove existing setup first')
@@ -31,7 +43,7 @@ def setup():
         choice=ask('Select tunnel to install','5')
         if choice=='0': return
         method={'1':'WireGuard','2':'tcpmux','3':'wssmux','4':'Rathole','5':'auto'}[choice]
-        iran=str(ipaddress.IPv4Address(ask('Iran public IPv4')))
+        iran=str(ipaddress.IPv4Address(ask('Iran public IPv4',detect_ipv4())))
         public=port('Public TCP port on Iran',2020)
         target=port('Existing service port on foreign server',2020)
         base=port('First tunnel control port',31000)
