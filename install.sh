@@ -23,9 +23,14 @@ def setup():
     if (D/'state.json').exists(): raise ValueError('Remove existing setup first')
     if foreign:
         cfg=json.loads(base64.urlsafe_b64decode(sys.argv[2]))
+        method=cfg.get('method','auto')
         iran=str(ipaddress.IPv4Address(cfg['iran']))
         public,target,base,token=cfg['public'],cfg['target'],cfg['base'],cfg['token']
     else:
+        print('1. WireGuard\\n2. Reverse TCP MUX\\n3. Reverse WSS MUX\\n4. Rathole\\n5. All tunnels + Automatic Failover\\n0. Back')
+        choice=ask('Select tunnel to install','5')
+        if choice=='0': return
+        method={'1':'WireGuard','2':'tcpmux','3':'wssmux','4':'Rathole','5':'auto'}[choice]
         iran=str(ipaddress.IPv4Address(ask('Iran public IPv4')))
         public=port('Public TCP port on Iran',2020)
         target=port('Existing service port on foreign server',2020)
@@ -37,6 +42,9 @@ def setup():
         if foreign: write(path,body)
     def unit(name,cmd,remote_side=False):
         if remote_side != foreign: return
+        if name.startswith('wg-') and method not in ('auto','WireGuard'): return
+        if name in ('tcpmux','wssmux') and method not in ('auto',name): return
+        if name=='rathole' and method not in ('auto','Rathole'): return
         body='[Unit]\nDescription=WTW '+name+'\nAfter=network-online.target\nWants=network-online.target\n[Service]\nExecStart='+cmd+'\nRestart=always\nRestartSec=3\n[Install]\nWantedBy=multi-user.target\n'
         write('/etc/systemd/system/wtw-'+name+'.service',body)
         run('systemctl','daemon-reload')
@@ -68,7 +76,7 @@ for repo,name in [('Musixal/Backhaul','backhaul'),('rathole-org/rathole','rathol
     open(p,'wb').write(b); os.chmod(p,0o755)
 INSTALL"""
     print('Installing upstream binaries on both hosts...')
-    run('bash','-c',installer)
+    if method!='WireGuard': run('bash','-c',installer)
     if foreign:
         remotekey=cfg['peerkey']; localpub=cfg['iranpub']
         put('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {remotekey}\nAddress = 10.203.77.2/30\n[Peer]\nPublicKey = {localpub}\nAllowedIPs = 10.203.77.1/32\nEndpoint = {iran}:{base}\nPersistentKeepalive = 15\n')
@@ -76,7 +84,7 @@ INSTALL"""
         localkey=run('wg','genkey'); localpub=run('wg','pubkey',data=localkey+'\n')
         remotekey=run('wg','genkey'); remotepub=run('wg','pubkey',data=remotekey+'\n')
         write('/etc/wireguard/wtw0.conf',f'[Interface]\nPrivateKey = {localkey}\nAddress = 10.203.77.1/30\nListenPort = {base}\n[Peer]\nPublicKey = {remotepub}\nAllowedIPs = 10.203.77.2/32\n')
-    run('systemctl','enable','--now','wg-quick@wtw0')
+    if method in ('auto','WireGuard'): run('systemctl','enable','--now','wg-quick@wtw0')
     # Dedicated health endpoint on foreign host; verify response through each actual tunnel.
     health=base+4
     put('/etc/wtwtunnel/health.py', 'from http.server import HTTPServer,BaseHTTPRequestHandler\nclass H(BaseHTTPRequestHandler):\n def do_GET(self):\n  self.send_response(200); self.end_headers(); self.wfile.write('+repr(token.encode())+')\nHTTPServer(("127.0.0.1",'+str(health)+'),H).serve_forever()\n')
@@ -107,18 +115,18 @@ INSTALL"""
     put('/etc/wtwtunnel/rathole.toml',client)
     unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml'); unit('rathole','/usr/local/bin/rathole /etc/wtwtunnel/rathole.toml',True)
     routes.append(['Rathole','127.0.0.1',dp,hp])
-    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,foreign=foreign,target=target,base=base)))
+    write(D/'state.json',json.dumps(dict(routes=routes,token=token,public=public,foreign=foreign,target=target,base=base,method=method,installed_method=method)))
     if foreign:
         print('Foreign setup complete. Return to Iran and run Test again.')
         return
-    cfg=dict(iran=iran,public=public,target=target,base=base,token=token,peerkey=remotekey,iranpub=localpub)
+    cfg=dict(iran=iran,public=public,target=target,base=base,token=token,peerkey=remotekey,iranpub=localpub,method=method)
     code=base64.urlsafe_b64encode(json.dumps(cfg).encode()).decode()
     print('Allow inbound UDP',base,'and TCP',str(base+1)+'-'+str(base+3),'on Iran firewall. Allow public TCP',public)
     print('Run this private command on FOREIGN server (contains secrets):')
     print('bash <(curl -fsSL https://raw.githubusercontent.com/ramin346/wtwtunnel/main/install.sh) --join '+shlex.quote(code))
     input('Press Enter after foreign installation completes...')
     test()
-    if ask('Enable automatic failover? y/n','y')=='y': unit('router','/usr/local/bin/wtwtunnel --router')
+    if method!='auto' or ask('Enable automatic failover? y/n','y')=='y': unit('router','/usr/local/bin/wtwtunnel --router')
 def state(): return json.loads((D/'state.json').read_text())
 def probe(route,s):
     start=time.monotonic()
@@ -131,6 +139,7 @@ def test():
     s=state()
     print('Selected method: '+s.get('method','auto'))
     for route in s['routes']:
+        if s.get('installed_method','auto') not in ('auto',route[0]): continue
         ms=probe(route,s)
         print(route[0], 'OPEN '+str(ms)+' ms' if ms is not None else 'FAILED / unavailable')
 def save_state(s):
@@ -179,6 +188,7 @@ def add_ports():
     if ask('Foreign setup successful? y/n','n')!='y': return
     for m in added:
         for i,mode in enumerate(['tcpmux','wssmux'],1):
+            if s.get('installed_method','auto') not in ('auto',mode): continue
             p=D/(mode+'.toml')
             body=p.read_text()
             line=f'"127.0.0.1:{m["routes"][i][2]}=127.0.0.1:{m["target"]}"'
@@ -187,7 +197,8 @@ def add_ports():
         p=D/'rathole.toml'
         with p.open('a') as out: out.write(f'\n[server.services.port{m["public"]}]\ntoken = "{s["token"]}"\nbind_addr = "127.0.0.1:{m["routes"][3][2]}"\n')
     s['mappings']=ms; save_state(s)
-    run('systemctl','restart','wtw-tcpmux','wtw-wssmux','wtw-rathole')
+    for mode in ('tcpmux','wssmux','Rathole'):
+        if s.get('installed_method','auto') in ('auto',mode): run('systemctl','restart','wtw-'+mode.lower())
     run('systemctl','enable','--now','wtw-router')
     run('systemctl','restart','wtw-router')
     list_ports()
@@ -204,8 +215,9 @@ def foreign_ports():
         pathlib.Path('/etc/systemd/system/'+name+'.service').write_text(unit)
         path=D/'rathole.toml'
         with path.open('a') as out: out.write(f'\n[client.services.port{public}]\ntoken = "{s["token"]}"\nlocal_addr = "127.0.0.1:{target}"\n')
-        run('systemctl','daemon-reload'); run('systemctl','enable','--now',name)
-    run('systemctl','restart','wtw-rathole')
+        if s.get('installed_method','auto') in ('auto','WireGuard'):
+            run('systemctl','daemon-reload'); run('systemctl','enable','--now',name)
+    if s.get('installed_method','auto') in ('auto','Rathole'): run('systemctl','restart','wtw-rathole')
     print('Foreign ports applied. Return to Iran.')
 def update():
     url='https://raw.githubusercontent.com/ramin346/wtwtunnel/main/install.sh?update='+str(time.time_ns())
@@ -216,7 +228,9 @@ def update():
         sp.run(['bash',path],check=True)
     finally: os.unlink(path)
 def select_method():
+    if not (D/'state.json').exists(): setup(); return
     s=state()
+    if s.get('installed_method','auto')!='auto': print('Only '+s['installed_method']+' is installed. Remove and setup again to change installed methods.'); return
     if s.get('foreign'): raise ValueError('Run on Iran server')
     print('0. Automatic failover')
     for i,r in enumerate(s['routes'],1):
